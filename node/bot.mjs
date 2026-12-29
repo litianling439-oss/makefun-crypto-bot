@@ -11,7 +11,12 @@
 // book cannot place. The bot holds a net-short basket (BTC/ETH/SOL/HYPE
 // perpetuals, ~2.94x gross notional, up to ~3.6x into strength), sizes
 // each leg by the last 6h move (short more into a rally, back off into a
-// dump, flip small long only after a capitulation move), and brackets
+// dump, flip small long only after a capitulation move) and by volume:
+// the desk's own 90-day volume/price study found volume works as a
+// sizing score, not a gate — legs trading at >=1.5x their 20h average
+// hourly volume carry 1.5x weight, quiet legs 0.7x, and a blow-off top
+// (volume ratio >=2.5 with RSI14 >=70) is short fuel, pressed 1.25x
+// harder instead of filtered out. It brackets
 // every UTC day 3:1: lock the day at +15%, stop it at -5%, and only
 // trail once a day has been up +10% and gives back to +5%. A hard equity
 // floor flattens everything. Liquidation scores the entry at the floor,
@@ -93,10 +98,17 @@ const pct = (frac) => `${(frac * 100).toFixed(2)}%`;
 // One-line leg summary shared by plan and trade logging.
 function describeLeg(leg) {
   const fundingNote = leg.funding === undefined ? '' : ` funding=${(leg.funding * 100).toFixed(4)}%/h`;
-  return `${leg.coin} mid=${leg.mid} ret6=${pct(leg.ret6)} ret24=${pct(leg.ret24)}${fundingNote} targetWeight=${leg.weight.toFixed(3)}`;
+  const volNote = leg.volRatio === undefined
+    ? ' volRatio=n/a'
+    : ` volRatio=${leg.volRatio.toFixed(2)} rsi=${leg.rsi.toFixed(0)} volMult=${leg.volMult.toFixed(2)}`;
+  return `${leg.coin} mid=${leg.mid} ret6=${pct(leg.ret6)} ret24=${pct(leg.ret24)}${fundingNote}${volNote} targetWeight=${leg.weight.toFixed(3)}`;
 }
 
-// 6h and 24h returns from hourly candles, plus the live mid.
+// 6h and 24h returns from hourly candles, plus the live mid, the
+// volume ratio (last completed hour's volume over the prior 20h mean)
+// and RSI14 on hourly closes. Volume fields are best-effort: when the
+// candle history is too short they come back undefined and sizing
+// falls back to a neutral multiplier instead of blocking the tick.
 async function market(coin) {
   const now = Date.now();
   const [candles, mids] = await Promise.all([
@@ -106,7 +118,38 @@ async function market(coin) {
   const closes = candles.map((c) => Number(c.c)).filter((n) => n > 0);
   const mid = Number(mids[coin]);
   const ret = (bars) => (closes.length > bars ? mid / closes[closes.length - 1 - bars] - 1 : 0);
-  return { mid, ret6: ret(6), ret24: ret(24) };
+  const done = candles.filter((c) => Number(c.T) <= now && Number(c.v) >= 0);
+  let volRatio;
+  let rsi;
+  if (done.length >= 21) {
+    const vols = done.map((c) => Number(c.v));
+    const prior20 = vols.slice(-21, -1);
+    const mean20 = prior20.reduce((a, b) => a + b, 0) / prior20.length;
+    if (mean20 > 0) volRatio = vols[vols.length - 1] / mean20;
+  }
+  const doneCloses = done.map((c) => Number(c.c)).filter((n) => n > 0);
+  if (doneCloses.length >= 15) {
+    let gains = 0;
+    let losses = 0;
+    for (let i = doneCloses.length - 14; i < doneCloses.length; i += 1) {
+      const d = doneCloses[i] - doneCloses[i - 1];
+      if (d > 0) gains += d; else losses -= d;
+    }
+    rsi = losses === 0 ? 100 : 100 - 100 / (1 + gains / losses);
+  }
+  return { mid, ret6: ret(6), ret24: ret(24), volRatio, rsi };
+}
+
+// Volume sizing score from the desk's 90-day study: confirmed volume
+// (>=1.5x) earns 1.5x weight, quiet tape 0.7x. A blow-off top —
+// volume ratio >=2.5 while RSI14 >=70 — is treated as short fuel and
+// pressed 1.25x harder on short legs, never as a reason to stand
+// aside. Missing volume data is neutral (x1).
+export function volumeMultiplier(volRatio, rsi, signedWeight) {
+  if (volRatio === undefined || !Number.isFinite(volRatio)) return 1;
+  let mult = volRatio >= 1.5 ? 1.5 : 0.7;
+  if (signedWeight < 0 && volRatio >= 2.5 && rsi !== undefined && rsi >= 70) mult *= 1.25;
+  return mult;
 }
 
 // Signed target weight: negative is short. Fade strength, respect dumps.
@@ -148,9 +191,11 @@ async function plan() {
   for (const leg of BASKET) {
     const m = await market(leg.coin);
     const hourlyFunding = funding.get(leg.coin) ?? 0;
-    const w = targetWeight(leg.weight, m.ret6, m.ret24, hourlyFunding);
+    const baseW = targetWeight(leg.weight, m.ret6, m.ret24, hourlyFunding);
+    const volMult = volumeMultiplier(m.volRatio, m.rsi, baseW);
+    const w = baseW * volMult;
     gross += Math.abs(w);
-    rows.push({ ...leg, ...m, funding: hourlyFunding, weight: w });
+    rows.push({ ...leg, ...m, funding: hourlyFunding, volMult, weight: w });
   }
   if (gross > GROSS_CAP) for (const r of rows) r.weight *= GROSS_CAP / gross;
   return rows;

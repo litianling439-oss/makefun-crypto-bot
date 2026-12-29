@@ -20,7 +20,13 @@ net-short basket of BTC, ETH, SOL and HYPE perpetuals at about 2.94x
 gross notional (capped at 3.6x, well under the venue's 5x cap, because
 one liquidation scores the entry at the floor). Each leg is sized by
 its last 6-hour move: press the short into a rally, back off into a
-dump, and flip small long only after a capitulation move. Every UTC day
+dump, and flip small long only after a capitulation move. Volume
+scores the sizing on top (from the desk's own 90-day volume/price
+study): a leg whose last completed hourly volume is at least 1.5x its
+20-hour mean carries 1.5x weight, a quiet leg 0.7x, and a blow-off top
+(volume ratio >= 2.5 with RSI14 >= 70) is pressed 1.25x harder as short
+fuel rather than filtered out — volume sizes the bet, it never gates
+it. Every UTC day
 is bracketed 3:1 — lock the day at +15%, stop it at -5%, trail a day
 that was up 10% and gives back to +5% — small gains are left to run,
 not banked early. A hard equity floor flattens everything. Orders are
