@@ -67,15 +67,33 @@ async function api(path, init = {}) {
   return JSON.parse(text);
 }
 
-async function hl(body) {
-  const res = await fetch('https://api.hyperliquid.xyz/info', {
-    method: 'POST',
-    signal: AbortSignal.timeout(20_000),
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(`Hyperliquid HTTP ${res.status}`);
-  return res.json();
+// Hyperliquid's public info endpoint is the price source; it rate-limits
+// bursts, so a failed read retries twice with a short pause before the
+// tick gives up. Order placement never retries — a duplicated order is
+// worse than a missed rebalance.
+async function hl(body, attempt = 0) {
+  try {
+    const res = await fetch('https://api.hyperliquid.xyz/info', {
+      method: 'POST',
+      signal: AbortSignal.timeout(20_000),
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(`Hyperliquid HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    if (attempt >= 2) throw err;
+    await new Promise((resolve) => setTimeout(resolve, 750 * (attempt + 1)));
+    return hl(body, attempt + 1);
+  }
+}
+
+const pct = (frac) => `${(frac * 100).toFixed(2)}%`;
+
+// One-line leg summary shared by plan and trade logging.
+function describeLeg(leg) {
+  const fundingNote = leg.funding === undefined ? '' : ` funding=${(leg.funding * 100).toFixed(4)}%/h`;
+  return `${leg.coin} mid=${leg.mid} ret6=${pct(leg.ret6)} ret24=${pct(leg.ret24)}${fundingNote} targetWeight=${leg.weight.toFixed(3)}`;
 }
 
 // 6h and 24h returns from hourly candles, plus the live mid.
@@ -129,9 +147,10 @@ async function plan() {
   const funding = await fundingRates();
   for (const leg of BASKET) {
     const m = await market(leg.coin);
-    const w = targetWeight(leg.weight, m.ret6, m.ret24, funding.get(leg.coin) ?? 0);
+    const hourlyFunding = funding.get(leg.coin) ?? 0;
+    const w = targetWeight(leg.weight, m.ret6, m.ret24, hourlyFunding);
     gross += Math.abs(w);
-    rows.push({ ...leg, ...m, weight: w });
+    rows.push({ ...leg, ...m, funding: hourlyFunding, weight: w });
   }
   if (gross > GROSS_CAP) for (const r of rows) r.weight *= GROSS_CAP / gross;
   return rows;
@@ -159,6 +178,16 @@ async function placeOrder(state, { symbol, side, qty }) {
   return o;
 }
 
+// Largest chunk of a remaining delta that fits the venue's per-order
+// cap, rounded down to the leg's quantity precision so a chunk can
+// never overshoot the target by a rounding step.
+function chunkQtyFor(deltaQty, leg, equity) {
+  const capQty = (ORDER_CAP_FRAC * equity) / leg.mid;
+  const raw = Math.min(Math.abs(deltaQty), capQty);
+  const scale = 10 ** leg.qtyDecimals;
+  return Math.floor(raw * scale) / scale;
+}
+
 // Move one leg toward its target notional, chunked under the order cap.
 async function rebalanceLeg(state, leg, equity, heldQty) {
   const targetQty = (leg.weight * equity) / leg.mid;
@@ -174,8 +203,7 @@ async function rebalanceLeg(state, leg, equity, heldQty) {
     delta = targetQty;
   }
   while (Math.abs(delta * leg.mid) > 0.02 * equity) {
-    const chunkNotional = Math.min(Math.abs(delta * leg.mid), ORDER_CAP_FRAC * equity);
-    const chunkQty = Math.floor((chunkNotional / leg.mid) * 10 ** leg.qtyDecimals) / 10 ** leg.qtyDecimals;
+    const chunkQty = chunkQtyFor(delta, leg, equity);
     if (chunkQty <= 0) break;
     await placeOrder(state, {
       symbol: symbolOf(leg.coin), side: delta > 0 ? 'buy' : 'sell',
@@ -196,6 +224,16 @@ async function flatten(state, positions) {
   }
 }
 
+// The daily 3:1 bracket, kept pure so the rule is testable on its own:
+// lock a +15% day, stop a -5% day, and trail only after the day has
+// been up +10% and slips back to +5% — small green days keep running.
+function bracketDecision(dayRet, peakRet) {
+  if (dayRet >= DAY_TAKE) return 'take';
+  if (dayRet <= DAY_STOP) return 'stop';
+  if (peakRet >= TRAIL_PEAK && dayRet <= TRAIL_LOCK) return 'trail';
+  return null;
+}
+
 async function trade() {
   if (!/^[0-9a-f]{8}$/.test(COMMIT8)) throw new Error('RACE_COMMIT8 must be the submitted commit prefix');
   const state = loadState();
@@ -208,19 +246,19 @@ async function trade() {
   state.dayPeak = Math.max(state.dayPeak ?? equity, equity);
   const dayRet = equity / state.dayAnchor - 1;
   const peakRet = state.dayPeak / state.dayAnchor - 1;
-  console.log(`equity=${equity.toFixed(2)} day=${today} dayRet=${(dayRet * 100).toFixed(2)}% peak=${(peakRet * 100).toFixed(2)}%`);
+  console.log(`equity=${equity.toFixed(2)} day=${today} dayRet=${pct(dayRet)} peak=${pct(peakRet)}`);
   saveState(state);
 
-  const bracketHit = dayRet >= DAY_TAKE || dayRet <= DAY_STOP || (peakRet >= TRAIL_PEAK && dayRet <= TRAIL_LOCK);
+  const bracketHit = bracketDecision(dayRet, peakRet);
   if (equity < EQUITY_FLOOR || bracketHit || state.haltedDay === today) {
     if (bracketHit || equity < EQUITY_FLOOR) state.haltedDay = today;
     saveState(state);
-    console.log(equity < EQUITY_FLOOR ? 'equity floor: flatten and halt' : 'daily bracket: flatten and halt for the UTC day');
+    console.log(equity < EQUITY_FLOOR ? 'equity floor: flatten and halt' : `daily bracket (${bracketHit}): flatten and halt for the UTC day`);
     await flatten(state, positions);
     return;
   }
   for (const leg of await plan()) {
-    console.log(`${leg.coin} mid=${leg.mid} ret6=${(leg.ret6 * 100).toFixed(2)}% ret24=${(leg.ret24 * 100).toFixed(2)}% targetWeight=${leg.weight.toFixed(3)}`);
+    console.log(describeLeg(leg));
     await rebalanceLeg(state, leg, equity, positions.get(symbolOf(leg.coin)) ?? 0);
   }
   const after = await accountAndPositions();
@@ -229,9 +267,7 @@ async function trade() {
 
 const mode = process.argv[2] ?? 'plan';
 if (mode === 'plan') {
-  for (const leg of await plan()) {
-    console.log(`${leg.coin} mid=${leg.mid} ret6=${(leg.ret6 * 100).toFixed(2)}% ret24=${(leg.ret24 * 100).toFixed(2)}% targetWeight=${leg.weight.toFixed(3)}`);
-  }
+  for (const leg of await plan()) console.log(describeLeg(leg));
 } else if (mode === 'status') {
   const { equity, cash, positions } = await accountAndPositions();
   console.log(`equity=${equity} cash=${cash} positions=${JSON.stringify([...positions])}`);
