@@ -9,7 +9,7 @@
 // scored by MPPM(gamma=10) over eight UTC daily splits, top 50 of ~1,036
 // entrants paid, and paid places must beat the cash par floor, so a flat
 // book cannot place. The bot holds a net-short basket (BTC/ETH/SOL/HYPE
-// perpetuals, ~2.1x gross notional, up to ~2.6x into strength), sizes
+// perpetuals, ~2.94x gross notional, up to ~3.6x into strength), sizes
 // each leg by the last 6h move (short more into a rally, back off into a
 // dump, flip small long only after a capitulation move), and brackets
 // every UTC day 3:1: lock the day at +15%, stop it at -5%, and only
@@ -32,7 +32,7 @@ const API = process.env.PREDICTED_API_URL ?? 'https://api.predicted.gg';
 const KEY = process.env.CT_API_KEY ?? '';
 const COMMIT8 = process.env.RACE_COMMIT8 ?? '';
 const STATE_PATH = process.env.BOT_STATE ?? new URL('../bot-state.json', import.meta.url).pathname;
-const GROSS_CAP = Number(process.env.GROSS_CAP ?? 2.6);
+const GROSS_CAP = Number(process.env.GROSS_CAP ?? 3.6);
 const DAY_TAKE = Number(process.env.DAY_TAKE ?? 0.15);
 const DAY_STOP = Number(process.env.DAY_STOP ?? -0.05);
 const TRAIL_PEAK = Number(process.env.TRAIL_PEAK ?? 0.10);
@@ -43,10 +43,10 @@ const ORDER_CAP_FRAC = Number(process.env.ORDER_CAP_FRAC ?? 0.22);
 
 // Base short weight per coin, as a fraction of equity (notional).
 const BASKET = [
-  { coin: 'BTC', weight: 0.55, qtyDecimals: 5 },
-  { coin: 'ETH', weight: 0.65, qtyDecimals: 4 },
-  { coin: 'SOL', weight: 0.45, qtyDecimals: 2 },
-  { coin: 'HYPE', weight: 0.45, qtyDecimals: 2 },
+  { coin: 'BTC', weight: 0.77, qtyDecimals: 5 },
+  { coin: 'ETH', weight: 0.91, qtyDecimals: 4 },
+  { coin: 'SOL', weight: 0.63, qtyDecimals: 2 },
+  { coin: 'HYPE', weight: 0.63, qtyDecimals: 2 },
 ];
 const symbolOf = (coin) => `${coin}-PERP.HYPERLIQUID`;
 

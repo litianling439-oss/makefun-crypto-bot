@@ -16,8 +16,8 @@ The race is scored by annualized MPPM(gamma = 10) over eight UTC daily
 splits, the top 50 of ~1,036 entrants are paid, and paid places must
 beat the zero-return cash floor, so the owner approved leverage with a
 short tilt: fade rallies rather than chase them. The bot holds a
-net-short basket of BTC, ETH, SOL and HYPE perpetuals at about 2.1x
-gross notional (capped at 2.6x, well under the venue's 5x cap, because
+net-short basket of BTC, ETH, SOL and HYPE perpetuals at about 2.94x
+gross notional (capped at 3.6x, well under the venue's 5x cap, because
 one liquidation scores the entry at the floor). Each leg is sized by
 its last 6-hour move: press the short into a rally, back off into a
 dump, and flip small long only after a capitulation move. Every UTC day
