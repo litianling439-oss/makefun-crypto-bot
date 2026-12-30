@@ -22,15 +22,20 @@ HYPE 1.05 of equity, hard-capped at 4.9x when volume sizing presses
 every leg at once — the venue refuses perpetual notional above 5x
 equity, measured live, so the book is sized just under that ceiling;
 at 4.9x a ~1% adverse basket move is a ~4.9% equity day, so the -5%
-daily stop below is the real risk control). Each leg is sized by
-its last 6-hour move: press the short into a rally, back off into a
-dump, and flip small long only after a capitulation move. Volume
-scores the sizing on top (from the desk's own 90-day volume/price
-study): a leg whose last completed hourly volume is at least 1.5x its
-20-hour mean carries 1.5x weight, a quiet leg 0.7x, and a blow-off top
-(volume ratio >= 2.5 with RSI14 >= 70) is pressed 1.25x harder as short
-fuel rather than filtered out — volume sizes the bet, it never gates
-it. Every UTC day
+daily stop below is the real risk control). A short is only opened
+or added once the rally signal has ended — never halfway up. A leg
+confirms when hourly RSI14 has peaked at 70+ within the last three
+bars, rolled over back under 70, and price has lost the hourly MA7,
+or when a volume climax (at least 1.5x the 20-hour mean hourly
+volume) prints a long upper wick and price loses MA7; a break below
+the hourly MA25 also allows full weight, pressing with the turned
+trend. Unconfirmed legs hold what they have and add nothing, and a
+volume breakout (2.5x+) holding above the prior 24-hour high with
+RSI still rising cuts the leg to 0.35x instead of fading strength.
+Only after confirmation does volume score the sizing (from the
+desk's own 90-day volume/price study): confirmed volume carries
+1.5x weight, quiet tape 0.7x. Legs still back off into a dump and
+flip small long only after a capitulation move. Every UTC day
 is bracketed 3:1 — lock the day at +15%, stop it at -5%, trail a day
 that was up 10% and gives back to +5% — small gains are left to run,
 not banked early. A hard equity floor flattens everything. Every

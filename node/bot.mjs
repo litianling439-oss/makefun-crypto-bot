@@ -14,13 +14,22 @@
 // perpetual notional above 5x equity (leverage_cap, measured live), so
 // the target book is sized just under that ceiling instead of asking
 // for leverage the venue will refuse mid-rebalance), sizes
-// each leg by the last 6h move (short more into a rally, back off into a
-// dump, flip small long only after a capitulation move) and by volume:
-// the desk's own 90-day volume/price study found volume works as a
-// sizing score, not a gate — legs trading at >=1.5x their 20h average
-// hourly volume carry 1.5x weight, quiet legs 0.7x, and a blow-off top
-// (volume ratio >=2.5 with RSI14 >=70) is short fuel, pressed 1.25x
-// harder instead of filtered out. It brackets
+// each leg by the last 6h move (back off into a dump, flip small long
+// only after a capitulation move) — but a short is only OPENED or
+// ADDED once the rally signal has actually ended, never halfway up:
+// the previous version pressed shorts into volume blow-offs and a
+// plain rebound ran the book through its -5% daily stop. A leg may
+// add short only on confirmation — RSI14 rolled over from >=70 and
+// price lost the hourly MA7, or a volume climax printed a long upper
+// wick and price lost MA7 — or once price breaks the hourly MA25
+// (trend turned, press with the move). Unconfirmed legs (mid-rally,
+// high consolidation, missing data) hold what they have and add
+// nothing; a volume breakout holding above the prior high with RSI
+// still rising cuts the leg to 0.35x instead of fading strength.
+// Volume sizing (the desk's 90-day study: >=1.5x the 20h mean hourly
+// volume carries 1.5x weight, quiet tape 0.7x) still applies, but
+// only after confirmation — volume sizes a confirmed bet, it no
+// longer talks the desk into shorting strength. It brackets
 // every UTC day 3:1: lock the day at +15%, stop it at -5%, and only
 // trail once a day has been up +10% and gives back to +5%. A hard equity
 // floor flattens everything. At ~4.9x gross a ~1% adverse basket move
@@ -114,19 +123,25 @@ function describeLeg(leg) {
   const fundingNote = leg.funding === undefined ? '' : ` funding=${(leg.funding * 100).toFixed(4)}%/h`;
   const volNote = leg.volRatio === undefined
     ? ' volRatio=n/a'
-    : ` volRatio=${leg.volRatio.toFixed(2)} rsi=${leg.rsi.toFixed(0)} volMult=${leg.volMult.toFixed(2)}`;
-  return `${leg.coin} mid=${leg.mid} ret6=${pct(leg.ret6)} ret24=${pct(leg.ret24)}${fundingNote}${volNote} targetWeight=${leg.weight.toFixed(3)}`;
+    : ` volRatio=${leg.volRatio.toFixed(2)} rsi=${leg.rsi?.toFixed(0) ?? 'n/a'} volMult=${leg.volMult.toFixed(2)}`;
+  const sigNote = leg.signal === undefined
+    ? ''
+    : ` signal=${leg.signal} ma7=${leg.ma7?.toFixed(2) ?? 'n/a'} ma25=${leg.ma25?.toFixed(2) ?? 'n/a'} heldWeight=${(leg.heldWeight ?? 0).toFixed(3)}`;
+  return `${leg.coin} mid=${leg.mid} ret6=${pct(leg.ret6)} ret24=${pct(leg.ret24)}${fundingNote}${volNote}${sigNote} targetWeight=${leg.weight.toFixed(3)}`;
 }
 
-// 6h and 24h returns from hourly candles, plus the live mid, the
-// volume ratio (last completed hour's volume over the prior 20h mean)
-// and RSI14 on hourly closes. Volume fields are best-effort: when the
-// candle history is too short they come back undefined and sizing
-// falls back to a neutral multiplier instead of blocking the tick.
+// 6h and 24h returns from hourly candles, plus the live mid and the
+// signal inputs: volume ratio (last completed hour's volume over the
+// prior 20h mean), RSI14 now / one bar ago / max of the last three
+// bars, hourly MA7 and MA25, the last completed candle's upper-wick
+// share, and the prior 24h high. Signal fields are best-effort: when
+// the candle history is too short they come back undefined and the
+// leg is treated as unconfirmed (hold, add nothing) instead of
+// blocking the tick.
 async function market(coin) {
   const now = Date.now();
   const [candles, mids] = await Promise.all([
-    hl({ type: 'candleSnapshot', req: { coin, interval: '1h', startTime: now - 30 * 3600e3, endTime: now } }),
+    hl({ type: 'candleSnapshot', req: { coin, interval: '1h', startTime: now - 60 * 3600e3, endTime: now } }),
     hl({ type: 'allMids' }),
   ]);
   const closes = candles.map((c) => Number(c.c)).filter((n) => n > 0);
@@ -134,7 +149,6 @@ async function market(coin) {
   const ret = (bars) => (closes.length > bars ? mid / closes[closes.length - 1 - bars] - 1 : 0);
   const done = candles.filter((c) => Number(c.T) <= now && Number(c.v) >= 0);
   let volRatio;
-  let rsi;
   if (done.length >= 21) {
     const vols = done.map((c) => Number(c.v));
     const prior20 = vols.slice(-21, -1);
@@ -142,28 +156,73 @@ async function market(coin) {
     if (mean20 > 0) volRatio = vols[vols.length - 1] / mean20;
   }
   const doneCloses = done.map((c) => Number(c.c)).filter((n) => n > 0);
-  if (doneCloses.length >= 15) {
+  // Simple 14-change RSI ending `back` bars before the last close.
+  const rsiAt = (back) => {
+    const end = doneCloses.length - back;
+    if (end < 15) return undefined;
     let gains = 0;
     let losses = 0;
-    for (let i = doneCloses.length - 14; i < doneCloses.length; i += 1) {
+    for (let i = end - 14; i < end; i += 1) {
       const d = doneCloses[i] - doneCloses[i - 1];
       if (d > 0) gains += d; else losses -= d;
     }
-    rsi = losses === 0 ? 100 : 100 - 100 / (1 + gains / losses);
+    return losses === 0 ? 100 : 100 - 100 / (1 + gains / losses);
+  };
+  const rsi = rsiAt(0);
+  const rsiPrev = rsiAt(1);
+  const rsiSeries = [rsiAt(2), rsiPrev, rsi].filter((n) => n !== undefined);
+  const rsiMax3 = rsiSeries.length ? Math.max(...rsiSeries) : undefined;
+  const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+  const ma7 = doneCloses.length >= 7 ? mean(doneCloses.slice(-7)) : undefined;
+  const ma25 = doneCloses.length >= 25 ? mean(doneCloses.slice(-25)) : undefined;
+  let upperWick;
+  let priorHigh;
+  if (done.length >= 2) {
+    const last = done[done.length - 1];
+    const [o, h, l, c] = [Number(last.o), Number(last.h), Number(last.l), Number(last.c)];
+    if (h > l) upperWick = (h - Math.max(o, c)) / (h - l);
+    priorHigh = Math.max(...done.slice(-25, -1).map((k) => Number(k.h)));
   }
-  return { mid, ret6: ret(6), ret24: ret(24), volRatio, rsi };
+  return { mid, ret6: ret(6), ret24: ret(24), volRatio, rsi, rsiPrev, rsiMax3, ma7, ma25, upperWick, priorHigh };
 }
 
 // Volume sizing score from the desk's 90-day study: confirmed volume
-// (>=1.5x) earns 1.5x weight, quiet tape 0.7x. A blow-off top —
-// volume ratio >=2.5 while RSI14 >=70 — is treated as short fuel and
-// pressed 1.25x harder on short legs, never as a reason to stand
-// aside. Missing volume data is neutral (x1).
-export function volumeMultiplier(volRatio, rsi, signedWeight) {
+// (>=1.5x) earns 1.5x weight, quiet tape 0.7x. It is applied ONLY to
+// a leg whose short signal has already confirmed (below) — the old
+// blow-off press (volume >=2.5 with RSI >=70 pressed 1.25x harder)
+// is gone: that was shorting halfway up the move. Missing volume
+// data is neutral (x1) but never confirms a signal on its own.
+export function volumeMultiplier(volRatio) {
   if (volRatio === undefined || !Number.isFinite(volRatio)) return 1;
-  let mult = volRatio >= 1.5 ? 1.5 : 0.7;
-  if (signedWeight < 0 && volRatio >= 2.5 && rsi !== undefined && rsi >= 70) mult *= 1.25;
-  return mult;
+  return volRatio >= 1.5 ? 1.5 : 0.7;
+}
+
+// Has the rally actually ended? Shorts open/add only on confirmation:
+//  - 'confirmed': RSI14 peaked >=70 within the last 3 hourly bars,
+//    is now falling and back under 70, and price lost MA7; or a
+//    volume climax (ratio >=1.5) printed a long upper wick (>=40% of
+//    the candle range) and price lost MA7.
+//  - 'weak': price below MA25 — trend turned down, press with it at
+//    full weight even without a fresh overbought rollover.
+//  - 'breakout': volume >=2.5x, price holding at/above the prior 24h
+//    high, RSI >=70 and not falling — strength, cut the short.
+//  - 'unconfirmed': everything else, including missing data — hold
+//    the existing leg, add nothing. No halfway-up entries.
+export function signalState(m) {
+  const { mid, volRatio, rsi, rsiPrev, rsiMax3, ma7, ma25, upperWick, priorHigh } = m;
+  if (rsi === undefined || ma7 === undefined || ma25 === undefined) return 'unconfirmed';
+  if (volRatio !== undefined && volRatio >= 2.5 && priorHigh !== undefined
+    && mid >= priorHigh && rsi >= 70 && (rsiPrev === undefined || rsi >= rsiPrev)) {
+    return 'breakout';
+  }
+  const lostMa7 = mid < ma7;
+  const rsiRollover = rsiMax3 !== undefined && rsiMax3 >= 70
+    && rsiPrev !== undefined && rsi < rsiPrev && rsi < 70;
+  const climaxWick = volRatio !== undefined && volRatio >= 1.5
+    && upperWick !== undefined && upperWick >= 0.4;
+  if (lostMa7 && (rsiRollover || climaxWick)) return 'confirmed';
+  if (mid < ma25) return 'weak';
+  return 'unconfirmed';
 }
 
 // Signed target weight: negative is short. Fade strength, respect dumps.
@@ -202,14 +261,38 @@ async function plan() {
   const rows = [];
   let gross = 0;
   const funding = await fundingRates();
+  // Held weights cap unconfirmed legs at what is already on: signal
+  // gating needs the current book. Without a key (offline plan) held
+  // is 0, so unconfirmed legs correctly plan to open nothing.
+  let equity = 0;
+  let positions = new Map();
+  if (KEY) {
+    try { ({ equity, positions } = await accountAndPositions()); } catch { /* plan stays readable */ }
+  }
   for (const leg of BASKET) {
     const m = await market(leg.coin);
     const hourlyFunding = funding.get(leg.coin) ?? 0;
-    const baseW = targetWeight(leg.weight, m.ret6, m.ret24, hourlyFunding);
-    const volMult = volumeMultiplier(m.volRatio, m.rsi, baseW);
-    const w = baseW * volMult;
+    const signal = signalState(m);
+    const heldWeight = equity > 0 ? ((positions.get(symbolOf(leg.coin)) ?? 0) * m.mid) / equity : 0;
+    let volMult = 1;
+    let w;
+    if (m.ret6 <= -0.05) {
+      // Capitulation bounce long keeps its own rule; it is not a
+      // halfway-up short and the signal gate does not apply.
+      w = targetWeight(leg.weight, m.ret6, m.ret24, hourlyFunding);
+    } else if (signal === 'breakout') {
+      w = -leg.weight * 0.35; // do not fade a volume breakout holding highs
+    } else if (signal === 'confirmed' || signal === 'weak') {
+      volMult = volumeMultiplier(m.volRatio);
+      if (signal === 'weak') volMult = Math.max(volMult, 1); // trend turned: full weight
+      w = targetWeight(leg.weight, m.ret6, m.ret24, hourlyFunding) * volMult;
+    } else {
+      // Unconfirmed: hold the existing short, add nothing. Target is
+      // the held weight itself (0 when flat), never a fresh entry.
+      w = Math.min(heldWeight, 0);
+    }
     gross += Math.abs(w);
-    rows.push({ ...leg, ...m, funding: hourlyFunding, volMult, weight: w });
+    rows.push({ ...leg, ...m, funding: hourlyFunding, volMult, signal, heldWeight, weight: w });
   }
   if (gross > GROSS_CAP) for (const r of rows) r.weight *= GROSS_CAP / gross;
   return rows;
