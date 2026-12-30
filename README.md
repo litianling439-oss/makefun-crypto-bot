@@ -16,9 +16,12 @@ The race is scored by annualized MPPM(gamma = 10) over eight UTC daily
 splits, the top 50 of ~1,036 entrants are paid, and paid places must
 beat the zero-return cash floor, so the owner approved leverage with a
 short tilt: fade rallies rather than chase them. The bot holds a
-net-short basket of BTC, ETH, SOL and HYPE perpetuals at about 2.94x
-gross notional (capped at 3.6x, well under the venue's 5x cap, because
-one liquidation scores the entry at the floor). Each leg is sized by
+net-short basket of BTC, ETH, SOL and HYPE perpetuals at about 10x
+gross notional at base weights (BTC 2.62 / ETH 3.09 / SOL 2.14 /
+HYPE 2.14 of equity, capped at 12x when volume sizing presses every
+leg at once; owner-directed leverage on paper money — at 10x a ~1%
+adverse basket move is a ~10% equity day, so the -5% daily stop below
+is the real risk control). Each leg is sized by
 its last 6-hour move: press the short into a rally, back off into a
 dump, and flip small long only after a capitulation move. Volume
 scores the sizing on top (from the desk's own 90-day volume/price
@@ -29,9 +32,12 @@ fuel rather than filtered out — volume sizes the bet, it never gates
 it. Every UTC day
 is bracketed 3:1 — lock the day at +15%, stop it at -5%, trail a day
 that was up 10% and gives back to +5% — small gains are left to run,
-not banked early. A hard equity floor flattens everything. Orders are
-chunked under the venue's 25%-of-equity order cap and a drift band
-keeps turnover down.
+not banked early. A hard equity floor flattens everything. Every
+order — opens, trims, closes and the flatten itself — is chunked to
+at most 20% of equity, under the venue's 25%-of-equity order cap, and
+a drift band keeps turnover down. A leg only closes-and-reopens when
+the held position and the target genuinely have opposite signs;
+trimming an overweight leg trades the delta directly.
 
 `PREDICTED.json` binds the entry to the predicted.gg agent by signed
 receipt. The sandbox entrypoint `main.ts` copies it to `/output` and

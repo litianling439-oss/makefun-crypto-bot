@@ -9,7 +9,9 @@
 // scored by MPPM(gamma=10) over eight UTC daily splits, top 50 of ~1,036
 // entrants paid, and paid places must beat the cash par floor, so a flat
 // book cannot place. The bot holds a net-short basket (BTC/ETH/SOL/HYPE
-// perpetuals, ~2.94x gross notional, up to ~3.6x into strength), sizes
+// perpetuals, ~10x gross notional at base weights, capped at 12x when
+// volume sizing presses every leg at once — owner-directed leverage,
+// paper money only), sizes
 // each leg by the last 6h move (short more into a rally, back off into a
 // dump, flip small long only after a capitulation move) and by volume:
 // the desk's own 90-day volume/price study found volume works as a
@@ -19,8 +21,10 @@
 // harder instead of filtered out. It brackets
 // every UTC day 3:1: lock the day at +15%, stop it at -5%, and only
 // trail once a day has been up +10% and gives back to +5%. A hard equity
-// floor flattens everything. Liquidation scores the entry at the floor,
-// so gross leverage stays well under the 5x venue cap.
+// floor flattens everything. At ~10x gross a ~1% adverse basket move is
+// a ~10% equity day, so the -5% daily stop is the real risk control and
+// will flatten the book on ordinary rallies; that is the owner's chosen
+// trade-off for convexity into a dump.
 //
 // Prices come from Hyperliquid's public API (no key); predicted.gg
 // itself sends no market quotes. Orders go to https://api.predicted.gg.
@@ -37,21 +41,26 @@ const API = process.env.PREDICTED_API_URL ?? 'https://api.predicted.gg';
 const KEY = process.env.CT_API_KEY ?? '';
 const COMMIT8 = process.env.RACE_COMMIT8 ?? '';
 const STATE_PATH = process.env.BOT_STATE ?? new URL('../bot-state.json', import.meta.url).pathname;
-const GROSS_CAP = Number(process.env.GROSS_CAP ?? 3.6);
+const GROSS_CAP = Number(process.env.GROSS_CAP ?? 12);
 const DAY_TAKE = Number(process.env.DAY_TAKE ?? 0.15);
 const DAY_STOP = Number(process.env.DAY_STOP ?? -0.05);
 const TRAIL_PEAK = Number(process.env.TRAIL_PEAK ?? 0.10);
 const TRAIL_LOCK = Number(process.env.TRAIL_LOCK ?? 0.05);
 const EQUITY_FLOOR = 78000;
-// Venue caps one opening order at 25% of equity; chunk below that.
-const ORDER_CAP_FRAC = Number(process.env.ORDER_CAP_FRAC ?? 0.22);
+// Venue caps one opening order at 25% of equity (its equity read can
+// lag ours, so stay well under); every order — opens, trims and closes
+// alike — is chunked to at most 20% of equity, env can only lower it.
+const ORDER_CAP_FRAC = Math.min(0.20, Number(process.env.ORDER_CAP_FRAC ?? 0.20));
 
 // Base short weight per coin, as a fraction of equity (notional).
+// Scaled ~3.4x from the earlier 2.94x basket to ~10x gross at base
+// weights (2.62+3.09+2.14+2.14 = 9.99); volume/rally multipliers can
+// press toward the 12x gross cap, quiet tape (0.7x) pulls it to ~7x.
 const BASKET = [
-  { coin: 'BTC', weight: 0.77, qtyDecimals: 5 },
-  { coin: 'ETH', weight: 0.91, qtyDecimals: 4 },
-  { coin: 'SOL', weight: 0.63, qtyDecimals: 2 },
-  { coin: 'HYPE', weight: 0.63, qtyDecimals: 2 },
+  { coin: 'BTC', weight: 2.62, qtyDecimals: 5 },
+  { coin: 'ETH', weight: 3.09, qtyDecimals: 4 },
+  { coin: 'SOL', weight: 2.14, qtyDecimals: 2 },
+  { coin: 'HYPE', weight: 2.14, qtyDecimals: 2 },
 ];
 const symbolOf = (coin) => `${coin}-PERP.HYPERLIQUID`;
 
@@ -233,39 +242,52 @@ function chunkQtyFor(deltaQty, leg, equity) {
   return Math.floor(raw * scale) / scale;
 }
 
-// Move one leg toward its target notional, chunked under the order cap.
-async function rebalanceLeg(state, leg, equity, heldQty) {
-  const targetQty = (leg.weight * equity) / leg.mid;
-  let delta = targetQty - heldQty;
-  const heldNotional = Math.abs(heldQty * leg.mid);
-  if (Math.abs(delta * leg.mid) < 0.08 * equity && heldNotional > 0) return; // drift band
-  if (Math.sign(delta) !== Math.sign(targetQty) && heldQty !== 0) {
-    // Crossing zero: close first as its own order.
-    await placeOrder(state, {
-      symbol: symbolOf(leg.coin), side: heldQty > 0 ? 'sell' : 'buy',
-      qty: Math.abs(heldQty).toFixed(leg.qtyDecimals),
-    });
-    delta = targetQty;
-  }
-  while (Math.abs(delta * leg.mid) > 0.02 * equity) {
-    const chunkQty = chunkQtyFor(delta, leg, equity);
+// Send a signed delta in cap-sized chunks; returns nothing, throws on
+// the first refused order so a tick never trades blind past a refusal.
+async function sendChunked(state, leg, equity, deltaQty) {
+  let remaining = deltaQty;
+  while (Math.abs(remaining * leg.mid) > 0.02 * equity) {
+    const chunkQty = chunkQtyFor(remaining, leg, equity);
     if (chunkQty <= 0) break;
     await placeOrder(state, {
-      symbol: symbolOf(leg.coin), side: delta > 0 ? 'buy' : 'sell',
+      symbol: symbolOf(leg.coin), side: remaining > 0 ? 'buy' : 'sell',
       qty: chunkQty.toFixed(leg.qtyDecimals),
     });
-    delta -= Math.sign(delta) * chunkQty;
+    remaining -= Math.sign(remaining) * chunkQty;
   }
 }
 
+// Move one leg toward its target notional, chunked under the order cap.
+// Crossing zero means the HELD position and the TARGET have opposite
+// signs — an overweight leg trimming back toward a same-sign target is
+// not a crossing. (The old sign(delta) test misread every overweight
+// trim as a crossing, flattened the leg and reopened it, burning fees
+// and tripping the venue size cap on the reopen.)
+async function rebalanceLeg(state, leg, equity, heldQty) {
+  const targetQty = (leg.weight * equity) / leg.mid;
+  const delta = targetQty - heldQty;
+  const heldNotional = Math.abs(heldQty * leg.mid);
+  if (Math.abs(delta * leg.mid) < 0.08 * equity && heldNotional > 0) return; // drift band
+  if (heldQty !== 0 && targetQty !== 0 && Math.sign(heldQty) !== Math.sign(targetQty)) {
+    await sendChunked(state, leg, equity, -heldQty); // close first, chunked
+    await sendChunked(state, leg, equity, targetQty);
+    return;
+  }
+  await sendChunked(state, leg, equity, delta);
+}
+
+// Flatten every perp leg, chunked like any other order: at ~10x gross
+// a single leg can be ~3x equity, far over the venue per-order cap.
 async function flatten(state, positions) {
+  const { equity } = await accountAndPositions();
+  const mids = await hl({ type: 'allMids' });
   for (const [symbol, qty] of positions) {
     if (qty === 0 || !symbol.endsWith('-PERP.HYPERLIQUID')) continue;
-    const leg = BASKET.find((b) => symbolOf(b.coin) === symbol);
-    await placeOrder(state, {
-      symbol, side: qty > 0 ? 'sell' : 'buy',
-      qty: Math.abs(qty).toFixed(leg?.qtyDecimals ?? 4),
-    });
+    const base = BASKET.find((b) => symbolOf(b.coin) === symbol);
+    const coin = symbol.split('-')[0];
+    const leg = { coin, qtyDecimals: base?.qtyDecimals ?? 4, mid: Number(mids[coin]) };
+    if (!(leg.mid > 0)) throw new Error(`no mid for ${coin}; cannot chunk flatten`);
+    await sendChunked(state, leg, equity, -qty);
   }
 }
 
