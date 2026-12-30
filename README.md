@@ -16,12 +16,13 @@ The race is scored by annualized MPPM(gamma = 10) over eight UTC daily
 splits, the top 50 of ~1,036 entrants are paid, and paid places must
 beat the zero-return cash floor, so the owner approved leverage with a
 short tilt: fade rallies rather than chase them. The bot holds a
-net-short basket of BTC, ETH, SOL and HYPE perpetuals at about 10x
-gross notional at base weights (BTC 2.62 / ETH 3.09 / SOL 2.14 /
-HYPE 2.14 of equity, capped at 12x when volume sizing presses every
-leg at once; owner-directed leverage on paper money — at 10x a ~1%
-adverse basket move is a ~10% equity day, so the -5% daily stop below
-is the real risk control). Each leg is sized by
+net-short basket of BTC, ETH, SOL and HYPE perpetuals at about 4.9x
+gross notional at base weights (BTC 1.28 / ETH 1.51 / SOL 1.05 /
+HYPE 1.05 of equity, hard-capped at 4.9x when volume sizing presses
+every leg at once — the venue refuses perpetual notional above 5x
+equity, measured live, so the book is sized just under that ceiling;
+at 4.9x a ~1% adverse basket move is a ~4.9% equity day, so the -5%
+daily stop below is the real risk control). Each leg is sized by
 its last 6-hour move: press the short into a rally, back off into a
 dump, and flip small long only after a capitulation move. Volume
 scores the sizing on top (from the desk's own 90-day volume/price

@@ -9,9 +9,11 @@
 // scored by MPPM(gamma=10) over eight UTC daily splits, top 50 of ~1,036
 // entrants paid, and paid places must beat the cash par floor, so a flat
 // book cannot place. The bot holds a net-short basket (BTC/ETH/SOL/HYPE
-// perpetuals, ~10x gross notional at base weights, capped at 12x when
-// volume sizing presses every leg at once — owner-directed leverage,
-// paper money only), sizes
+// perpetuals, ~4.9x gross notional at base weights, hard-capped at 4.9x
+// when volume sizing presses every leg at once — the venue rejects
+// perpetual notional above 5x equity (leverage_cap, measured live), so
+// the target book is sized just under that ceiling instead of asking
+// for leverage the venue will refuse mid-rebalance), sizes
 // each leg by the last 6h move (short more into a rally, back off into a
 // dump, flip small long only after a capitulation move) and by volume:
 // the desk's own 90-day volume/price study found volume works as a
@@ -21,8 +23,8 @@
 // harder instead of filtered out. It brackets
 // every UTC day 3:1: lock the day at +15%, stop it at -5%, and only
 // trail once a day has been up +10% and gives back to +5%. A hard equity
-// floor flattens everything. At ~10x gross a ~1% adverse basket move is
-// a ~10% equity day, so the -5% daily stop is the real risk control and
+// floor flattens everything. At ~4.9x gross a ~1% adverse basket move
+// is a ~4.9% equity day, so the -5% daily stop is the real risk control and
 // will flatten the book on ordinary rallies; that is the owner's chosen
 // trade-off for convexity into a dump.
 //
@@ -41,7 +43,7 @@ const API = process.env.PREDICTED_API_URL ?? 'https://api.predicted.gg';
 const KEY = process.env.CT_API_KEY ?? '';
 const COMMIT8 = process.env.RACE_COMMIT8 ?? '';
 const STATE_PATH = process.env.BOT_STATE ?? new URL('../bot-state.json', import.meta.url).pathname;
-const GROSS_CAP = Number(process.env.GROSS_CAP ?? 12);
+const GROSS_CAP = Math.min(4.9, Number(process.env.GROSS_CAP ?? 4.9));
 const DAY_TAKE = Number(process.env.DAY_TAKE ?? 0.15);
 const DAY_STOP = Number(process.env.DAY_STOP ?? -0.05);
 const TRAIL_PEAK = Number(process.env.TRAIL_PEAK ?? 0.10);
@@ -53,14 +55,17 @@ const EQUITY_FLOOR = 78000;
 const ORDER_CAP_FRAC = Math.min(0.20, Number(process.env.ORDER_CAP_FRAC ?? 0.20));
 
 // Base short weight per coin, as a fraction of equity (notional).
-// Scaled ~3.4x from the earlier 2.94x basket to ~10x gross at base
-// weights (2.62+3.09+2.14+2.14 = 9.99); volume/rally multipliers can
-// press toward the 12x gross cap, quiet tape (0.7x) pulls it to ~7x.
+// Scaled to ~4.9x gross at base weights (1.28+1.51+1.05+1.05 = 4.89),
+// just under the venue's measured 5x perpetual-notional ceiling;
+// volume/rally multipliers press legs up but the 4.9x gross cap scales
+// the whole basket back proportionally, quiet tape (0.7x) pulls the
+// book to ~3.4x. Target gross therefore never exceeds ~4.9x, so a
+// rebalance never dies on a leverage_cap refusal.
 const BASKET = [
-  { coin: 'BTC', weight: 2.62, qtyDecimals: 5 },
-  { coin: 'ETH', weight: 3.09, qtyDecimals: 4 },
-  { coin: 'SOL', weight: 2.14, qtyDecimals: 2 },
-  { coin: 'HYPE', weight: 2.14, qtyDecimals: 2 },
+  { coin: 'BTC', weight: 1.28, qtyDecimals: 5 },
+  { coin: 'ETH', weight: 1.51, qtyDecimals: 4 },
+  { coin: 'SOL', weight: 1.05, qtyDecimals: 2 },
+  { coin: 'HYPE', weight: 1.05, qtyDecimals: 2 },
 ];
 const symbolOf = (coin) => `${coin}-PERP.HYPERLIQUID`;
 
